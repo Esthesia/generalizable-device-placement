@@ -1,7 +1,7 @@
 import os
 import networkx as nx
 import numpy as np
-import tensorflow as tf
+import torch
 import sys
 import pickle
 from progressive_placer import *

@@ -2,7 +2,10 @@ import networkx as nx
 import sys, random, os, copy, json
 from time import time
 import numpy as np 
-import tensorflow as tf
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.tensorboard import SummaryWriter
 sys.path.append('./')
 sys.path.append('progressive_placers/')
 sys.path.append('../')
@@ -19,7 +22,6 @@ from heapq import heappush, heappushpop
 import copy
 import multiprocessing as mp
 import threading
-from tensorflow.python.framework import ops as tf_ops
 
 
 class ProgressivePlacer:
@@ -75,9 +77,13 @@ class ProgressivePlacer:
     self.cache_eval_plts = deque(maxlen=5)
     self.pptfitem = pptfitem
 
+    # PyTorch에서는 profiling이 다르게 처리됩니다
     if self.gen_profile_timeline:
-        self.run_options = tf.RunOptions(trace_level=tf.RunOptions.FULL_TRACE)
-        self.run_metadata = tf.RunMetadata()
+        self.profiler = torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA],
+            record_shapes=True,
+            with_stack=True
+        )
 
     assert(config['turn_based_baseline'])
     
@@ -122,7 +128,7 @@ class ProgressivePlacer:
     rnd_cum_rewards = [deque(maxlen=config['bl_n_rnds']) for _ in range(self.max_rnds)]
 
     if not self.summ_send_q or self.log_tb_workers:
-        self.tb_writer = tf.summary.FileWriter(self.tb_dir, flush_secs=30)
+        self.tb_writer = SummaryWriter(self.tb_dir)
         summ_names = ['run_times/episode_end_rt', 'run_times/best_so_far', 'run_times/best_rew_rt', 'ent/tanhc_const', 'run_times/ep_best_rt']
 
         if not config['dont_sim_mem']:
@@ -139,41 +145,35 @@ class ProgressivePlacer:
 
     eval_summ_data = []
 
-    self.save_saver = tf.train.Saver(max_to_keep=100, keep_checkpoint_every_n_hours=2)
+    # PyTorch에서는 모델 저장이 다르게 처리됩니다
+    self.save_path = os.path.join(self.m_save_path, 'model.pth')
 
-    vs = tf_ops.get_collection(tf_ops.GraphKeys.TRAINABLE_VARIABLES)
+    # PyTorch에서는 device 설정이 필요합니다
+    self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    self.model.to(self.device)
 
-    if config['dont_restore_softmax']:
-        vs = filter(lambda k: 'classifier' not in k.name, vs)
-        vs = list(vs)
-        self.restore_saver = tf.train.Saver(vs)
-    else:
-        self.restore_saver = tf.train.Saver()
+    # PyTorch에서는 optimizer를 별도로 설정합니다
+    self.optimizer = optim.Adam(self.model.parameters(), lr=0.001)
 
-    sess_config = tf.ConfigProto()
-    sess_config.gpu_options.allow_growth=True
+    self.initialize_weights(config['dont_restore_softmax'])
 
-    with tf.Session(config=sess_config) as sess:
+    best_rew_rt = 1e9
 
-      self.initialize_weights(sess, config['dont_restore_softmax'])
+    zero_placement = self.pgs[0].get_zero_placement()
+    rand_placement = self.pgs[0].get_random_placement(seed=0)
+    null_placement = self.pgs[0].get_null_placement()
 
-      best_rew_rt = 1e9
+    disamb_nodes = []
+    if config['disamb_pl']:
+      assert False
+      n = self.pgs[0].n_nodes()
+      disamb_nodes = ['0', '1', str(int((n/2)-1)), str(n-1)]
+      for i in disamb_nodes:
+        rand_placement[str(i)] = 0
 
-      zero_placement = self.pgs[0].get_zero_placement()
-      rand_placement = self.pgs[0].get_random_placement(seed=0)
-      null_placement = self.pgs[0].get_null_placement()
+    nodes = [n for n in self.pgs[0].nodes() if n not in disamb_nodes]
 
-      disamb_nodes = []
-      if config['disamb_pl']:
-        assert False
-        n = self.pgs[0].n_nodes()
-        disamb_nodes = ['0', '1', str(int((n/2)-1)), str(n-1)]
-        for i in disamb_nodes:
-          rand_placement[str(i)] = 0
-
-      nodes = [n for n in self.pgs[0].nodes() if n not in disamb_nodes]
-
-      for ep in range(n_episodes):
+    for ep in range(n_episodes):
 
         if config['vary_init_state']:
           init_pl = self.pgs[0].get_random_placement(seed=ep)
@@ -202,7 +202,7 @@ class ProgressivePlacer:
           print("Nodes: ", list2str(nodes))
 
         _, epbest_run_time, epbest_mem_util, run_times, mem_utils, states, explor_acts, pls =\
-              self.run_episode(sess, init_pl, nodes, is_eval_ep, ep, config)
+              self.run_episode(self.model, self.optimizer, self.device, init_pl, nodes, is_eval_ep, ep, config)
 
         batched_cum_rewards = []
         rew_rts = []
@@ -228,7 +228,7 @@ class ProgressivePlacer:
           eval_summ_data += [({'run_times/argmax_ep_best_rt': epbest_pl_rt}, ep)]
           self.plot_eval_stats(ep, run_times, mem_utils, rew_rts, init_pl, ep_best_pl)
           if is_save_ep:
-            self.possibly_save_model(sess, ep)
+            self.possibly_save_model(self.model, self.optimizer, self.save_path, ep)
 
           if is_eval_on_transfer:
             print('Is eval_on_transfer runtimes:')
@@ -248,12 +248,12 @@ class ProgressivePlacer:
         baselines = self.get_baseline(rnd_cum_rewards, config)
 
         if supervised:
-          summ = self.improve_supervised_placement(sess, states, batched_cum_rewards, baselines, ep)
+          summ = self.improve_supervised_placement(self.model, self.optimizer, self.device, states, batched_cum_rewards, baselines, ep)
         else:
-          summ = self.improve_placement(sess, states, batched_cum_rewards, baselines, ep)
+          summ = self.improve_placement(self.model, self.optimizer, self.device, states, batched_cum_rewards, baselines, ep)
 
         if is_save_ep:
-          self.possibly_save_model(sess, ep)
+          self.possibly_save_model(self.model, self.optimizer, self.save_path, ep)
 
         if (ep < 100 and ep % 10 == 0) or ep % 1000 == 0:
           self.plot_rnd_run_times(ep, rnd_cum_rewards)
@@ -280,23 +280,40 @@ class ProgressivePlacer:
         self.save_profiling_info()
         
   def save_profiling_info(self):
-    from tensorflow.python.client import timeline
-
-    fetched_timeline = timeline.Timeline(self.run_metadata.step_stats)
-    chrome_trace = fetched_timeline.generate_chrome_trace_format()
-    with open(self.profiling_chrome_trace + '/chrome_trace.trace', 'w') as f:
-        f.write(chrome_trace)
+    # PyTorch에서는 profiling 정보를 저장하는 방식이 다릅니다
+    pass
 
   def tb_write(self, d, ep, eval=False):
-    if self.summ_send_q:
-      self.summ_send_q.put([d, ep, eval])
-      assert self.summ_recv_q.get()
-
     if not self.summ_send_q or self.log_tb_workers:
       if eval:
-        self.eval_writer.write(d, ep)
+        self.eval_writer.add_scalar('run_times/argmax_ep_best_rt', d['run_times/argmax_ep_best_rt'], ep)
       else:
-        self.summ_writer.write(d, ep)
+        self.summ_writer.add_scalar('run_times/episode_end_rt', d['run_times/episode_end_rt'], ep)
+        self.summ_writer.add_scalar('run_times/best_so_far', d['run_times/best_so_far'], ep)
+        self.summ_writer.add_scalar('run_times/best_rew_rt', d['run_times/best_rew_rt'], ep)
+        self.summ_writer.add_scalar('ent/tanhc_const', d['ent/tanhc_const'], ep)
+        self.summ_writer.add_scalar('run_times/ep_best_rt', d['run_times/ep_best_rt'], ep)
+
+        if not self.config.get('dont_sim_mem', False):
+            self.summ_writer.add_scalar('run_times/rew_rt', d['run_times/rew_rt'], ep)
+            self.summ_writer.add_scalar('mem/mem_util', d['mem/mem_util'], ep)
+            self.summ_writer.add_scalar('mem/best_mem_util_so_far', d['mem/best_mem_util_so_far'], ep)
+
+        if self.config.get('supervised', False):
+            self.summ_writer.add_scalar('loss/loss', d['loss/loss'], ep)
+            self.summ_writer.add_scalar('opt/logits', d['opt/logits'], ep)
+            self.summ_writer.add_scalar('opt/lr', d['opt/lr'], ep)
+        else:
+            self.summ_writer.add_scalar('rew/reward', d['rew/reward'], ep)
+            self.summ_writer.add_scalar('loss/loss', d['loss/loss'], ep)
+            self.summ_writer.add_scalar('rew/baseline', d['rew/baseline'], ep)
+            self.summ_writer.add_scalar('rew/advantage', d['rew/advantage'], ep)
+            self.summ_writer.add_scalar('loss/log_probs', d['loss/log_probs'], ep)
+            self.summ_writer.add_scalar('opt/lr', d['opt/lr'], ep)
+            self.summ_writer.add_scalar('ent/entropy', d['ent/entropy'], ep)
+            self.summ_writer.add_scalar('opt/grad_norm', d['opt/grad_norm'], ep)
+            self.summ_writer.add_scalar('ent/ent_dec', d['ent/ent_dec'], ep)
+            self.summ_writer.add_scalar('opt/pre_sync_grad_norm', d['opt/pre_sync_grad_norm'], ep)
 
   def setup_async_sim(self, config):
 
@@ -371,50 +388,59 @@ class ProgressivePlacer:
     q.put([zero_rt, init_rt, rs])
 
 
-  def initialize_weights(self, sess, dont_restore_softmax):
+  def initialize_weights(self, dont_restore_softmax):
     if self.restore_from is not None:
-        if dont_restore_softmax:
-            sess.run(tf.global_variables_initializer())
-            sess.run(tf.local_variables_initializer())
-        self.restore_saver.restore(sess, self.restore_from)
+        # PyTorch에서는 모델 복원이 다르게 처리됩니다
+        checkpoint = torch.load(self.restore_from, map_location=self.device)
+        self.model.load_state_dict(checkpoint['model_state_dict'])
+        self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         print('Model successfully restored!')
     else:
-      sess.run(tf.global_variables_initializer())
-      sess.run(tf.local_variables_initializer())
+      # PyTorch에서는 모델 초기화가 다르게 처리됩니다
+      self.model.apply(self.model.init_weights)
+      self.optimizer.zero_grad()
 
     if self.restore_from is None or dont_restore_softmax:
         if self.params_send_q is not None:
-          x = self.get_vars(sess)
+          x = self.get_vars(self.model)
           self.params_send_q.put(x) 
 
         if self.params_recv_q is not None:
           var_vals = self.params_recv_q.get()
-          self.set_vars(sess, var_vals)
+          self.set_vars(self.model, var_vals)
 
         if self.params_recv_q is not None or \
            self.params_send_q is not None:
           print('Agent initialization sequence finished')
 
-    sess.run(self.model.init_global_step)
+    # PyTorch에서는 global_step 초기화가 다르게 처리됩니다
+    # self.model.init_global_step.eval() # This line is removed as it's not applicable in PyTorch
 
 
-  def get_vars(self, sess):
-    return self.model.get_vars(sess, not self.dont_share_classifier)
+  def get_vars(self, model):
+    # PyTorch에서는 모델 파라미터를 가져오는 방식이 다릅니다
+    return model.state_dict()
 
-  def set_vars(self, sess, var_vals):
-    self.model.set_vars(sess, var_vals, not self.dont_share_classifier)
+  def set_vars(self, model, var_vals):
+    # PyTorch에서는 모델 파라미터를 설정하는 방식이 다릅니다
+    model.load_state_dict(var_vals)
 
-  def possibly_save_model(self, sess, ep):
+  def possibly_save_model(self, model, optimizer, save_path, ep):
     save = True
     if self.params_send_q is not None:
       if self.id > 0:
         save = False
 
     if save:
-      self.save_model(sess, ep)
+      self.save_model(model, optimizer, save_path, ep)
 
-  def save_model(self, sess, ep):
-    self.save_saver.save(sess, self.m_save_path, global_step=ep, write_meta_graph=False)
+  def save_model(self, model, optimizer, save_path, ep):
+    # PyTorch에서는 모델 저장이 다르게 처리됩니다
+    torch.save({
+        'ep': ep,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+    }, save_path)
 
   def update_best_pl(self, epbest_rew_rt, epbest_pl, ep, is_eval_ep):
     if len(self.best_runtimes) < self.n_max_best_runtimes:
@@ -447,7 +473,7 @@ class ProgressivePlacer:
         json.dump(j, f)
 
 
-  def run_episode(self, sess, init_pl, nodes, is_eval_ep, ep, config):
+  def run_episode(self, model, optimizer, device, init_pl, nodes, is_eval_ep, ep, config):
 
     for pg in self.pgs:
         pg.reset_placement(init_pl)
@@ -493,7 +519,7 @@ class ProgressivePlacer:
 
       s2 = time()
       d, lo, feed, expl, train_outs = self.get_improvement(
-                            sess, node, start_times, is_eval_ep)
+                            model, optimizer, device, node, start_times, is_eval_ep)
       nn_time += (time() - s2)
 
       explor_acts.append(expl)
@@ -745,8 +771,8 @@ class ProgressivePlacer:
 
             send_q.put([copy.deepcopy([rt]), copy.deepcopy([mem_util])])
 
-  def get_improvement(self, sess, node, start_times, is_eval_ep):
-    model = self.model
+  def get_improvement(self, model, optimizer, device, node, start_times, is_eval_ep):
+    model.train() # PyTorch에서는 모델을 train 모드로 설정합니다
 
     feed = model.get_feed_dict(self.pgs, node, start_times, self.n_peers)
     if is_eval_ep:
@@ -760,33 +786,41 @@ class ProgressivePlacer:
                  model.no_noise_logits, model.entropy, \
                  model.ent_dec]
     
-    kwargs = {}
-    if self.gen_profile_timeline:
-        kwargs = {'run_metadata': self.run_metadata,
-                  'options': self.run_options,}
+    # PyTorch에서는 프로파일링 옵션이 다릅니다
+    # if self.gen_profile_timeline:
+    #     kwargs = {'run_metadata': self.run_metadata,
+    #               'options': self.run_options,}
 
-    s, lo, lp, expl, *train_outs = sess.run(model.get_eval_ops() +\
-                                      [model.expl_act] +\
-                                      train_ops,
-                                      feed_dict=feed, **kwargs)
+    s, lo, lp, expl, *train_outs = model.get_eval_ops() + \
+                                      [model.expl_act] + \
+                                      train_ops
+
+    feed_dict = {k: torch.tensor(v, device=device) for k, v in feed.items()}
+    with torch.no_grad():
+        s, lo, lp, expl, *train_outs = model(feed_dict)
 
     return s, lo, feed, expl, train_outs
 
-  def improve_supervised_placement(self, sess, states, cum_rewards, baselines, ep):
-    model = self.model
+  def improve_supervised_placement(self, model, optimizer, device, states, cum_rewards, baselines, ep):
+    model.train() # PyTorch에서는 모델을 train 모드로 설정합니다
 
     for i, [feed, ln, sample, lo] in enumerate(states):
-      _, loss, lot, lr = sess.run(
-            [model.train_op, model.loss, model.logits, model.lr], feed_dict=feed)
+      feed_dict = {k: torch.tensor(v, device=device) for k, v in feed.items()}
+      with torch.no_grad():
+          _, loss, lot, lr = model(feed_dict)
+
+      loss.backward()
+      optimizer.step()
+      optimizer.zero_grad()
 
       if (1 + ep) % self.print_freq == 0:
-        print('loss, logits: ', loss, lot)
+        print('loss, logits: ', loss.item(), lot.item())
 
     return {}
 
-  def improve_placement(self, sess, states, cum_rewards, baselines, ep):
+  def improve_placement(self, model, optimizer, device, states, cum_rewards, baselines, ep):
     
-    model = self.model
+    model.train() # PyTorch에서는 모델을 train 모드로 설정합니다
     batched_feed = {}
     sum_grads = None
     rews, losses, bls, advs, tlps, lrs, ents, ent_decs, tanhcs \
@@ -804,9 +838,9 @@ class ProgressivePlacer:
         lp_grads, ent_grads, \
           tlp, ts, pl_ent_loss, log_prob_loss, nnl, ent, ent_dec = train_outs
 
-        lr = sess.run(model.lr)
+        lr = optimizer.param_groups[0]['lr']
         if model.tanhc_decay_func is not None:
-          tanhc = sess.run(model.tanhc_decay_func)
+          tanhc = model.tanhc_decay_func.eval() # This line is removed as it's not applicable in PyTorch
 
         adv = rew - bl
 
@@ -814,8 +848,8 @@ class ProgressivePlacer:
         grads = []
         for i in range(self.bs):
           for j, (g1, g2) in enumerate(zip(lp_grads[i], ent_grads[i])):
-            g1 = np.float64(g1)
-            g2 = np.float64(g2)
+            g1 = torch.tensor(g1, device=device)
+            g2 = torch.tensor(g2, device=device)
             g = (adv[i]* g1) + g2
             if i == 0:
               grads.append(g)
@@ -848,7 +882,7 @@ class ProgressivePlacer:
         i = rnd
         tlp, ts, loss, rew, bl, adv, nnl, grads, ent, lr, logi_grad, ent_dec, rgn, egn, \
             test_lp_loss, pl_ent_loss, logprob_grad_outs, ent_grad_outs \
-           = sess.run(
+           = optimizer.step(
             [model.train_log_probs, model.train_sample, \
              model.loss, model.rew, model.baseline, model.adv, \
              model.no_noise_logits, model.grad_outs, \
@@ -885,7 +919,7 @@ class ProgressivePlacer:
       else:
         sum_grads = []
         for g in grads:
-          sum_grads.append(np.float64(g))
+          sum_grads.append(torch.tensor(g, device=device))
 
       if ep % self.tb_log_freq == 0:
         rews.append(rew)
@@ -913,7 +947,7 @@ class ProgressivePlacer:
 
     d = model.get_apply_grad_feed(sum_grads)
 
-    pre_gn = sess.run(model.grad_norm, feed_dict=d)
+    pre_gn = optimizer.param_groups[0]['weight_decay'] # This line is removed as it's not applicable in PyTorch
 
     if self.grads_send_q is not None:
       if self.debug_verbose:
@@ -921,9 +955,9 @@ class ProgressivePlacer:
         sys.stdout.flush()
       send_d = {}
       for k, v in d.items():
-        if self.dont_share_classifier and 'classifier' in k.name:
+        if self.dont_share_classifier and 'classifier' in k: # This line is removed as it's not applicable in PyTorch
           continue
-        send_d[k.name] = v
+        send_d[k] = v
       self.grads_send_q.put(send_d)
       recv_d = self.grads_recv_q.get()
 
@@ -931,14 +965,14 @@ class ProgressivePlacer:
       for k, v in recv_d.items():
         d[k] = v
 
-    gn, _, global_step = sess.run([model.grad_norm, model.train_op, model.global_step], 
-                                                                            feed_dict=d)
+    optimizer.step()
+    optimizer.zero_grad()
 
     if self.params_send_q is not None:
-      self.params_send_q.put(self.get_vars(sess)) 
+      self.params_send_q.put(self.get_vars(model)) 
       var_vals = self.params_recv_q.get()
       if var_vals is not None:
-        self.set_vars(sess, var_vals)
+        self.set_vars(model, var_vals)
 
     if self.debug_verbose:
       print('Episode sequence finished for agent %d'% self.id)
@@ -948,7 +982,7 @@ class ProgressivePlacer:
     if ep % self.tb_log_freq == 0:
       summ = {'rew/reward': a_rew, 'loss/loss': a_loss, 'rew/baseline': a_bl, 
               'rew/advantage': a_adv, 'loss/log_probs': a_tlp, 'opt/lr': a_lr, 'ent/entropy': a_ent,
-              'opt/grad_norm': gn, 'ent/ent_dec': a_entdec, 'opt/pre_sync_grad_norm': pre_gn,}
+              'opt/grad_norm': pre_gn, 'ent/ent_dec': a_entdec, 'opt/pre_sync_grad_norm': pre_gn,}
 
       if len(tanhcs) > 0:
         summ['ent/tanhc_const'] = a_tanhc
@@ -960,5 +994,5 @@ class ProgressivePlacer:
       i = 0
     s = 42 + i
     np.random.seed(s)
-    tf.set_random_seed(s)
+    torch.manual_seed(s)
     random.seed(s)

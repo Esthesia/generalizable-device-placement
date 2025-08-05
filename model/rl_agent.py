@@ -1,27 +1,28 @@
 import rl_params as params
 import numpy as np
-import tensorflow as tf
-from tensorflow.python.framework import ops as tf_ops
-from tensorflow.python.ops import variable_scope
-from tensorflow.python.summary import summary
-from tensorflow.python.training import adam, rmsprop, gradient_descent
-from tensorflow.python.ops import clip_ops
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.tensorboard import SummaryWriter
 
-class ReinforceAgent(object):
+class ReinforceAgent(nn.Module):
 
   def __init__(self, seed, bs):
+    super(ReinforceAgent, self).__init__()
     self.seed = seed
     self.bs = bs
-    self.rew = tf.placeholder(tf.float32)
-    self.baseline = tf.placeholder(tf.float32)
-    self.adv = self.rew - self.baseline
-    self.logits_noise_train_ph = tf.placeholder(tf.float32)
-    self.sample_ph = tf.placeholder(tf.float32)
-    self.is_eval_ph = tf.placeholder_with_default(0., None)
+    
+    # PyTorch에서는 placeholder 대신 직접 텐서를 사용합니다
+    self.rew = None
+    self.baseline = None
+    self.adv = None
+    self.logits_noise_train_ph = None
+    self.sample_ph = None
+    self.is_eval_ph = None
 
     # self.episode = tf.placeholder(tf.float32)
-    self.global_step = tf.train.get_or_create_global_step()
-    self.init_global_step = tf.assign(self.global_step, 0)
+    self.global_step = 0
+    self.init_global_step = 0
 
     self.lr_init = params.lr_init
     self.lr_dec = params.lr_dec
@@ -53,58 +54,53 @@ class ReinforceAgent(object):
 
     self.tanhc_decay_func = None
     if self.tanhc_init:
-      tanhc_decay_func = tf.train.polynomial_decay(self.tanhc_init,
+      # PyTorch에서는 polynomial decay를 직접 구현해야 합니다
+      self.tanhc_decay_func = self._polynomial_decay(self.tanhc_init,
             self.global_step - self.tanhc_start_dec_step, self.tanhc_dec_steps, self.tanhc_max)
-
-      self.tanhc_decay_func = tf.minimum(tanhc_decay_func, self.tanhc_max)
 
     self.no_grad_clip = params.no_grad_clip
     self.set_vars_ops = None
     ent_gstep = self.global_step - self.ent_start_dec_step
     if self.ent_dec_approach == 'exponential':
-        self.ent_dec_func = tf.train.exponential_decay(self.ent_dec_init, 
-                        ent_gstep, self.ent_dec_steps, self.ent_dec, False),
+        self.ent_dec_func = self._exponential_decay(self.ent_dec_init, 
+                        ent_gstep, self.ent_dec_steps, self.ent_dec, False)
     elif self.ent_dec_approach == 'linear':
-        self.ent_dec_func = tf.train.polynomial_decay(self.ent_dec_init, 
+        self.ent_dec_func = self._polynomial_decay(self.ent_dec_init, 
                         ent_gstep, self.ent_dec_lin_steps, self.ent_dec_min)
     elif self.ent_dec_approach == 'step':
-        self.ent_dec_func = tf.constant(self.ent_dec_min)
+        self.ent_dec_func = self.ent_dec_min
 
-    ent_dec = tf.cond(
-          tf.less(self.global_step, self.ent_start_dec_step),
-          lambda: tf.constant(self.ent_dec_init),
-          lambda: self.ent_dec_func,
-          name = 'ent_decay')
+    if self.global_step < self.ent_start_dec_step:
+      self.ent_dec = self.ent_dec_init
+    else:
+      self.ent_dec = self.ent_dec_func
 
-    self.ent_dec = tf.maximum(ent_dec, self.ent_dec_min)
+    self.ent_dec = max(self.ent_dec, self.ent_dec_min)
+
+  def _polynomial_decay(self, initial_value, global_step, decay_steps, end_value):
+    """PyTorch에서 polynomial decay를 구현합니다."""
+    if global_step >= decay_steps:
+      return end_value
+    else:
+      return initial_value + (end_value - initial_value) * (global_step / decay_steps)
+
+  def _exponential_decay(self, initial_value, global_step, decay_steps, decay_rate, staircase=False):
+    """PyTorch에서 exponential decay를 구현합니다."""
+    if staircase:
+      global_step = (global_step // decay_steps) * decay_steps
+    return initial_value * (decay_rate ** (global_step / decay_steps))
 
   def setup_lr(self):
-
     lr_gstep = self.global_step - self.lr_start_decay_step
     lr_init = self.lr_init
 
-    def f1():
-      return tf.constant(lr_init)
-
-    def exp_f():
-      return tf.train.exponential_decay(lr_init, lr_gstep,
-                               self.lr_decay_steps, self.lr_dec, True)
-
-    def poly_f():
-      return tf.train.polynomial_decay(lr_init, lr_gstep,
-                              self.lr_decay_steps, self.lr_min)
-
-    f2 = exp_f
-    if self.lr_dec_approach == 'linear':
-      f2 = poly_f
-
-    learning_rate = tf.cond(
-        tf.less(self.global_step, self.lr_start_decay_step),
-        f1,
-        f2,
-        name="learning_rate")
-    self.lr = tf.maximum(learning_rate, self.lr_min)
-    return self.lr 
+    if self.global_step < self.lr_start_decay_step:
+      return lr_init
+    else:
+      if self.lr_dec_approach == 'linear':
+        return self._polynomial_decay(lr_init, lr_gstep, self.lr_decay_steps, self.lr_min)
+      else:
+        return self._exponential_decay(lr_init, lr_gstep, self.lr_decay_steps, self.lr_dec, True)
 
   def _get_optimizer(self):
 
@@ -113,11 +109,11 @@ class ReinforceAgent(object):
     # tf.summary.scalar('lr', self.lr)
     optimizer_type = self.optimizer_type
     if optimizer_type == "adam":
-      opt = adam.AdamOptimizer(lr)
+      opt = optim.Adam(self.parameters(), lr=lr)
     elif optimizer_type == "sgd":
-      opt = gradient_descent.GradientDescentOptimizer(lr)
+      opt = optim.SGD(self.parameters(), lr=lr)
     elif optimizer_type == "rmsprop":
-      opt = rmsprop.RMSPropOptimizer(lr)
+      opt = optim.RMSprop(self.parameters(), lr=lr)
     return opt
 
   '''

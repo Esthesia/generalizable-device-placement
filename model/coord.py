@@ -6,7 +6,8 @@ from numpy.linalg import norm as np_norm
 import time, os, json, random
 import copy
 import sys
-import tensorflow as tf
+import torch
+from torch.utils.tensorboard import SummaryWriter
 from cust_tb_summ import CustomTBSummary
 
 class Coordinator(object):
@@ -279,7 +280,7 @@ class Coordinator(object):
 
       os.system('mkdir -p %s 2> /dev/null' % tb_dir)
 
-      tb_writer = tf.summary.FileWriter(tb_dir)
+      tb_writer = SummaryWriter(tb_dir)
       self.summ_writer += [CustomTBSummary(tb_writer, summ_names)]
       self.eval_writer += [CustomTBSummary(tb_writer, ['run_times/argmax_ep_best_rt'])]
 

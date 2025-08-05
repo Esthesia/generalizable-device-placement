@@ -1,43 +1,47 @@
-import tensorflow as tf
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 
 INIT_SCALE = 1
 
-def glorot(shape, scope='default', dtype=tf.float32):
+def glorot(shape, dtype=torch.float32):
   # Xavier Glorot & Yoshua Bengio (AISTATS 2010) initialization (Eqn 16)
-  with tf.variable_scope(scope):
-    init_range = np.sqrt(6.0* INIT_SCALE/ (shape[0] + shape[1]))
-    init = tf.random_uniform(shape, minval=-init_range, maxval=init_range, dtype=dtype)
-    return tf.Variable(init, dtype=dtype)
+  init_range = np.sqrt(6.0 * INIT_SCALE / (shape[0] + shape[1]))
+  init = torch.rand(shape, dtype=dtype) * 2 * init_range - init_range
+  return nn.Parameter(init)
 
-def zero_init(shape, scope='default', dtype=tf.float32):
-  with tf.variable_scope(scope):
-    init = np.zeros(shape)
-    return tf.Variable(init, dtype=dtype)
+def zero_init(shape, dtype=torch.float32):
+  init = torch.zeros(shape, dtype=dtype)
+  return nn.Parameter(init)
 
-class FNN(object):
+class FNN(nn.Module):
   # hidden_layer_sizes: list of hidden layer sizes
   # out_size: Size of the last softmax layer
-  def __init__(self, inp_size, hidden_layer_sizes, out_size, name, dtype=tf.float32):
-
+  def __init__(self, inp_size, hidden_layer_sizes, out_size, name, dtype=torch.float32):
+    super(FNN, self).__init__()
+    
     layers = []
     sizes = [inp_size] + hidden_layer_sizes + [out_size]
     for i in range(len(sizes) - 1):
-      w = glorot((sizes[i], sizes[i+1]), name, dtype=dtype)
-      b = zero_init((1, sizes[i+1]), name, dtype=dtype)
+      w = glorot((sizes[i], sizes[i+1]), dtype=dtype)
+      b = zero_init((1, sizes[i+1]), dtype=dtype)
       layers.append([w, b])
 
-    self.layers = layers
+    self.layers = nn.ParameterList([layer for layer in layers])
 
   # *Don't* add softmax or relu at the end
-  def build(self, inp_tensor):
+  def forward(self, inp_tensor):
     out = inp_tensor
     for idx, [w, b] in enumerate(self.layers):
-      out = tf.matmul(out, w) + b
+      out = torch.matmul(out, w) + b
       if idx != len(self.layers) - 1:
-        out = tf.nn.relu(out)
+        out = F.relu(out)
 
     return out
+
+  def build(self, inp_tensor):
+    return self.forward(inp_tensor)
 
 
 '''
@@ -55,13 +59,14 @@ class FNN(object):
     b_g: 1 x d2     Variable
 '''
 
-class Aggregator(object):
+class Aggregator(nn.Module):
   # N is the max number of children to be aggregated
   # d is the degree of embeddings
   # d1 is the degree of embedding transformation
   # d2 is degree of aggregation
   def __init__(self, d, d1=None, d2=None, use_mask=True, normalize_aggs=False,
-                                            small_nn=False, dtype=tf.float32):
+                                            small_nn=False, dtype=torch.float32):
+    super(Aggregator, self).__init__()
     self.d = d
     self.d1 = d1
     self.d2 = d2
@@ -75,7 +80,7 @@ class Aggregator(object):
 
     self.use_mask = use_mask
     if use_mask:
-      self.Ma = tf.placeholder(dtype, shape=(None, None))
+      self.register_buffer('Ma', None)
       
     if small_nn:
       hidden_layer_f, hidden_layer_g = [], []
@@ -89,45 +94,42 @@ class Aggregator(object):
   def build(self, E, debug=False, mask=None):
     summ = 100
 
-    f = tf.nn.relu(self.f.build(E))
+    f = F.relu(self.f.build(E))
     self.f_out = f
 
     if debug:
-      f = tf.Print(f, [f], message='output of f: ', summarize=summ)
+      print('output of f: ', f)
 
     if self.use_mask or mask is not None:
       if mask is None:
         mask = self.Ma
 
-      g = tf.matmul(mask, f)
+      g = torch.matmul(mask, f)
       if self.normalize_aggs:
-        d = tf.cond(
-              tf.reduce_sum(mask) > 0,
-                  lambda: tf.reduce_sum(mask), 
-                  lambda: 1.)
-
+        d = torch.sum(mask) if torch.sum(mask) > 0 else 1.0
         g /= d
 
       if debug:
         print(f, g, self.Ma)
     else:
-      g = tf.reduce_sum(f, 0, keepdims=True)
+      g = torch.sum(f, 0, keepdim=True)
 
     if debug:
-      g = tf.Print(g, [g], message='after mask: ',summarize=summ)
+      print('after mask: ', g)
 
-    g = tf.nn.relu(self.g.build(g))
+    g = F.relu(self.g.build(g))
 
     if debug:
-      g = tf.Print(g, [g], message='output of g: ', summarize=summ)
+      print('output of g: ', g)
 
     return g
 
   def get_ph(self):
     return self.Ma
 
-class Classifier(object):
-  def __init__(self, inp_size, hidden_layer_sizes, out_size, dtype=tf.float32):
+class Classifier(nn.Module):
+  def __init__(self, inp_size, hidden_layer_sizes, out_size, dtype=torch.float32):
+    super(Classifier, self).__init__()
     self.nn = FNN(inp_size, hidden_layer_sizes,
                    out_size, 'classifier', dtype=dtype)
 
@@ -137,21 +139,17 @@ class Classifier(object):
 ''' 
   change this to be generic across different graphs to be placed
 '''
-class Messenger(object):
+class Messenger(nn.Module):
 
-  def __init__(self, d, d1, small_nn=False, dtype=tf.float32):
+  def __init__(self, d, d1, small_nn=False, dtype=torch.float32):
+    super(Messenger, self).__init__()
     # forward pass
-    with tf.name_scope('FPA'):
-      # self.fpa = Aggregator(d, d1, d1, False, small_nn=small_nn, dtype=dtype)
-      self.fpa = Aggregator(d, d1, d1, False, small_nn=small_nn, dtype=dtype)
-    with tf.name_scope('BPA'):
-      self.bpa = Aggregator(d, d1, d1, False, small_nn=small_nn, dtype=dtype)
-      # self.bpa = Aggregator(d, d1, d1, False, small_nn=small_nn, dtype=dtype)
-    with tf.name_scope('node_transform'):
-      if small_nn:
-        self.node_transform = FNN(d, [d], d1, 'fnn', dtype=dtype)
-      else:
-        self.node_transform = FNN(d, [d, d], d1, 'fnn', dtype=dtype)
+    self.fpa = Aggregator(d, d1, d1, False, small_nn=small_nn, dtype=dtype)
+    self.bpa = Aggregator(d, d1, d1, False, small_nn=small_nn, dtype=dtype)
+    if small_nn:
+      self.node_transform = FNN(d, [d], d1, 'fnn', dtype=dtype)
+    else:
+      self.node_transform = FNN(d, [d, d], d1, 'fnn', dtype=dtype)
 
   def build(self, G, node_order, E, bs=1):
     try:
@@ -162,21 +160,19 @@ class Messenger(object):
         for n in nodes:
           msgs = [node2emb[pred] for pred in messages_from(n)]
 
-          node2emb[n] = tf.expand_dims(self_trans[G.get_idx(n), :],
-                                        axis=0)
+          node2emb[n] = torch.unsqueeze(self_trans[G.get_idx(n), :], dim=0)
 
           if len(msgs) > 0:
-            t = tf.concat(msgs, axis=0)
+            t = torch.cat(msgs, dim=0)
             inp = agg.build(t)
             node2emb[n] += inp
 
-        return tf.concat([node2emb[n] for n in G.nodes()], 
-                            axis=0)
+        return torch.cat([node2emb[n] for n in G.nodes()], dim=0)
 
       out_fpa = message_pass(node_order, G.predecessors, self.fpa)
       out_bpa = message_pass(reversed(node_order), G.neighbors, self.bpa)
 
-      out = tf.concat([out_fpa, out_bpa], axis=-1)
+      out = torch.cat([out_fpa, out_bpa], dim=-1)
       
       return out
     except Exception:
@@ -185,8 +181,8 @@ class Messenger(object):
 
 class RadialMessenger(Messenger):
 
-  def __init__(self, k, d, d1, small_nn=False, dtype=tf.float32):
-    Messenger.__init__(self, d, d1, small_nn, dtype)
+  def __init__(self, k, d, d1, small_nn=False, dtype=torch.float32):
+    super(RadialMessenger, self).__init__(d, d1, small_nn, dtype)
     self.dtype = dtype
     self.k = k
 
@@ -194,53 +190,45 @@ class RadialMessenger(Messenger):
     assert np.trace(f_adj) == 0
     assert np.trace(b_adj) == 0
 
-    E = tf.cast(E, dtype=self.dtype)
+    E = E.to(dtype=self.dtype)
 
-    E = tf.reshape(E, [-1, tf.shape(E)[-1]])
+    E = E.reshape(-1, E.shape[-1])
     self_trans = self.node_transform.build(E)
-    # self_trans = tf.Print(self_trans, [self_trans], message='self_trans: ', summarize=100000000)
 
     def message_pass(adj, agg):
-        sink_mask = (np.sum(adj, axis=-1) > 0)
-        # sink_mask = np.float32(sink_mask)
-        # sink_mask = np.float16(sink_mask)
-        # adj = np.float16(adj)
-        sink_mask = tf.cast(sink_mask, self.dtype)
-        adj = tf.cast(adj, self.dtype)
+        sink_mask = (torch.sum(adj, dim=-1) > 0)
+        sink_mask = sink_mask.to(dtype=self.dtype)
+        adj = adj.to(dtype=self.dtype)
 
         x = self_trans
         for i in range(self.k):
-          # x = tf.Print(x, [x], message='pre agg: x', summarize=1000)
           x = agg.build(x, mask=adj)
-          # x = tf.Print(x, [x], message='x', summarize=1000)
-          x = sink_mask * tf.transpose(x)
-          x = tf.transpose(x)
+          x = sink_mask * x.transpose(0, 1)
+          x = x.transpose(0, 1)
           x += self_trans
 
         return x
 
     def f(adj):
       n = adj.shape[0]
-      t = np.zeros([bs*n]* 2, dtype=np.float32)
+      t = torch.zeros([bs*n, bs*n], dtype=torch.float32)
       for i in range(bs):
-        t[i*n: (i+1)* n, i*n: (i+1)*n] = adj
+        t[i*n: (i+1)* n, i*n: (i+1)*n] = torch.tensor(adj, dtype=torch.float32)
 
       return t
 
     f_adj = f(f_adj)
     b_adj = f(b_adj)
 
-    with tf.variable_scope('Forward_pass'):
-        out_fpa = message_pass(f_adj, self.fpa)
-    with tf.variable_scope('Backward_pass'):
-        out_bpa = message_pass(b_adj, self.bpa)
+    out_fpa = message_pass(f_adj, self.fpa)
+    out_bpa = message_pass(b_adj, self.bpa)
 
-    out = tf.concat([out_fpa, out_bpa], axis=-1)
-    out = tf.cast(out, tf.float32)
+    out = torch.cat([out_fpa, out_bpa], dim=-1)
+    out = out.to(torch.float32)
 
     return out
 
   def mess_build(self, G, node_order, E):
-    return Messenger.build(self, G, node_order ,E)
+    return super().build(G, node_order, E)
 
 
